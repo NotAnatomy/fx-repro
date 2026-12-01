@@ -1,5 +1,5 @@
-// Command fx-repro is the CLI entry point. scan and plan are implemented;
-// the other subcommands are stubs.
+// Command fx-repro is the CLI entry point. scan, plan, record, and status
+// are implemented; export is a stub.
 package main
 
 import (

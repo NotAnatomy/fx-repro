@@ -14,12 +14,12 @@ The search shape — bisection that keeps required dependencies enabled, driven 
 
 ## Modules
 
-These packages are the planned layout. All but `internal/export` exist today; `scan` and `plan` are the implemented commands.
+These packages are the planned layout. All but `internal/export` exist today; `scan`, `plan`, `record`, and `status` are the implemented commands.
 
 | Package | Job |
 | --- | --- |
 | `cmd/fx-repro` | Process entry point. Calls `internal/cli`. |
-| `internal/cli` | Argument parsing, exit codes, and output: `scan` and `plan` (human summary or `--json`); `record`, `status`, `export` stubs. |
+| `internal/cli` | Argument parsing, exit codes, and output: `scan`, `plan`, `record`, and `status` (human summary or `--json`); `export` stub. |
 | `internal/manifest` | Find resource folders the way FXServer does, and read `fxmanifest.lua` / `__resource.lua` as text for `dependency` and `provide` values. Never execute Lua. |
 | `internal/graph` | Resources and their `dependency` / `dependencies` edges, resolved by name, FXServer system resource, or `provide`. Reports missing dependencies and cycles (strongly connected components). |
 | `internal/planner` | Bisection. A trial set stays closed under required dependencies: enabling a resource enables what it requires, and a required resource stays while a dependent is still on. Replays recorded verdicts to find the next trial. |
@@ -58,6 +58,12 @@ FXServer starts a dependency that is already `Starting` without error, so a cycl
 
 `plan` exits 3 for missing dependencies or cycles, like `scan`, but still writes the state and prints the trial. It refuses an existing state file (exit 4, unless `--fresh`) when it is corrupt, has another `schema_version`, is for another `root`, was planned with other pins, or no longer matches the scanned resources and units.
 
+## Record and status
+
+`record` and `status` never build a plan; they need the state file `plan` wrote. `record` rescans the root, rebuilds the search with the stored pins, and applies the same checks as `plan`: same pins, candidates, and units. It then checks that the current trial has no verdict yet, that the search is not done, and that `trial` is what replaying `history` gives. It appends `{id: trial.id, verdict}`, replays the verdicts with the planner, and writes the new state, with warnings recomputed as `plan` does. Any refusal is exit 4 and leaves the file untouched.
+
+`status` reads the file and prints it. It rescans only to note that the resources changed or cannot be opened; it never writes.
+
 ## State file
 
 Default path `<resources-dir>/.fx-repro/state.json`; `--state <path>` overrides it. FXServer and `scan` skip the hidden `.fx-repro` folder. The file is written to a temporary file in the same folder and renamed into place.
@@ -65,7 +71,7 @@ Default path `<resources-dir>/.fx-repro/state.json`; `--state <path>` overrides 
 ```json
 {
   "schema_version": 1,
-  "root": "C:/FXServer/server-data/resources",
+  "root": "..",
   "pinned": ["my-core"],
   "candidates": ["cyc-a", "cyc-b", "my-db", "my-hud"],
   "units": [{ "resources": ["cyc-a", "cyc-b"] }, { "resources": ["my-db"] }, { "resources": ["my-hud"] }],
@@ -82,12 +88,12 @@ Default path `<resources-dir>/.fx-repro/state.json`; `--state <path>` overrides 
 | Field | Meaning |
 | --- | --- |
 | `schema_version` | `1`. Changes only when an existing field is removed or changes meaning. |
-| `root` | Absolute path of `<resources-dir>`, with `/`. |
+| `root` | `<resources-dir>`, with `/`: relative to the state file's folder (`..` for the default path), or absolute when no relative path exists (another drive on Windows). An absolute `root`, as earlier versions wrote, still loads; `plan` and `record` rewrite it as relative. Paths are resolved, then compared, so either form matches. |
 | `pinned` | Pinned resources, including what pins pulled in. Sorted. |
 | `candidates` | Every other scanned resource. Sorted. |
 | `units` | Candidate units in dependency order; members sorted. |
 | `trial` | `id` (from 1), `enable` (pins and tested resources, dependency order), `disable` (every other candidate, sorted). |
-| `history` | One entry per trial, in order: `{"id": n, "verdict": "crash" \| "works" \| "unknown"}`. Ids are 1, 2, 3, ... `record` will append here. |
+| `history` | One entry per trial, in order: `{"id": n, "verdict": "crash" \| "works" \| "unknown"}`. Ids are 1, 2, 3, ... `record` appends here. |
 | `baseline` | Candidates kept on because a trial with them worked. Sorted. |
 | `suspects` | Candidates that may still hold the cause. Sorted. |
 | `done` | The search cannot narrow further. |
@@ -98,6 +104,6 @@ Every list is an array, never `null`. The file holds resource names and planner 
 
 ## Trial loop
 
-`scan` fills the graph from a resources directory. `plan` asks the planner for the next set and writes the state file. The human applies that set and tries the crash. `record` (not implemented yet) appends the verdict to `history`. `plan` replays the history and proposes the next set. `export` writes the smallest set still marked crashing, plus its dependency closure.
+`scan` fills the graph from a resources directory. `plan` asks the planner for the first set and writes the state file. The human applies that set and tries the crash. `record` appends the verdict to `history`, replays it through the planner, writes the state, and prints the next set, until one unit is left. `status` shows where the search stands. `export` (not implemented yet) writes the smallest set still marked crashing, plus its dependency closure.
 
 That is the whole program. No plugin host, no embedded server, no crash watcher in v1.
