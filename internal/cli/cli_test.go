@@ -38,16 +38,6 @@ func TestHelp(t *testing.T) {
 	}
 }
 
-func TestStubCommands(t *testing.T) {
-	code, out, _ := run("export")
-	if code != ExitNotImplemented {
-		t.Errorf("export exit code = %d, want %d", code, ExitNotImplemented)
-	}
-	if strings.TrimSpace(out) != NotImplemented {
-		t.Errorf("export stdout = %q, want %q", out, NotImplemented)
-	}
-}
-
 func TestUnknownCommand(t *testing.T) {
 	code, out, errOut := run("bisect")
 	if code != ExitUsage || out != "" || !strings.Contains(errOut, `unknown command "bisect"`) {

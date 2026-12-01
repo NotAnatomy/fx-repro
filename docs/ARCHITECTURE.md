@@ -14,17 +14,17 @@ The search shape — bisection that keeps required dependencies enabled, driven 
 
 ## Modules
 
-These packages are the planned layout. All but `internal/export` exist today; `scan`, `plan`, `record`, and `status` are the implemented commands.
+These packages are the whole layout. `scan`, `plan`, `record`, `status`, and `export` are implemented.
 
 | Package | Job |
 | --- | --- |
 | `cmd/fx-repro` | Process entry point. Calls `internal/cli`. |
-| `internal/cli` | Argument parsing, exit codes, and output: `scan`, `plan`, `record`, and `status` (human summary or `--json`); `export` stub. |
+| `internal/cli` | Argument parsing, exit codes, and output: `scan`, `plan`, `record`, `status`, and `export` (human summary or `--json`). Loads the state file and writes files. |
 | `internal/manifest` | Find resource folders the way FXServer does, and read `fxmanifest.lua` / `__resource.lua` as text for `dependency` and `provide` values. Never execute Lua. |
 | `internal/graph` | Resources and their `dependency` / `dependencies` edges, resolved by name, FXServer system resource, or `provide`. Reports missing dependencies and cycles (strongly connected components). |
 | `internal/planner` | Bisection. A trial set stays closed under required dependencies: enabling a resource enables what it requires, and a required resource stays while a dependent is still on. Replays recorded verdicts to find the next trial. |
 | `internal/history` | The versioned state file: search space, current trial, and each verdict (`crash`, `works`, `unknown`), so a run can resume. |
-| `internal/export` | Minimal shareable repro: resource names and dependency edges. No commercial or escrowed file bytes. No `server.cfg` secrets, license keys, or connection strings. |
+| `internal/export` | Builds the export artifacts from the state file and, when it still matches, a fresh scan: the cfg snippet (`ensure` / `stop` lines) and the repro report (Markdown and `--json`). Resource names, relative paths, dependency edges, verdicts, and warnings only. No commercial or escrowed file bytes. No `server.cfg` secrets, license keys, or connection strings. Strips absolute paths from warnings. |
 
 ## Scan rules
 
@@ -63,6 +63,16 @@ FXServer starts a dependency that is already `Starting` without error, so a cycl
 `record` and `status` never build a plan; they need the state file `plan` wrote. `record` rescans the root, rebuilds the search with the stored pins, and applies the same checks as `plan`: same pins, candidates, and units. It then checks that the current trial has no verdict yet, that the search is not done, and that `trial` is what replaying `history` gives. It appends `{id: trial.id, verdict}`, replays the verdicts with the planner, and writes the new state, with warnings recomputed as `plan` does. Any refusal is exit 4 and leaves the file untouched.
 
 `status` reads the file and prints it. It rescans only to note that the resources changed or cannot be opened; it never writes.
+
+## Export
+
+`export` reads the state file and never writes it. It rescans the root and rebuilds the search with the stored pins, only for relative paths, dependency edges, scan warnings, and the planner's order; it does not replay verdicts. If the scan fails or no longer matches the plan (the same check as `record`), it exports names from the state file and says so in a warning.
+
+- **In progress:** `trial.enable` and `trial.disable` as stored.
+- **Done with suspects:** pins ∪ baseline ∪ suspects, which is closed by construction, sorted by the planner's order (`Search.Order`, the order of `trial.enable`); every other candidate is disabled. The last trial is not used: after `works`, it did not include the culprit. Without a scan, the order is the pins, then the candidates in `units` order; pins never depend on candidates, so that is dependencies first too.
+- **Done without suspects:** the last trial, reported as no crashing set found.
+
+Outputs go through `history.WriteFile`, the same temporary-file-and-rename writer as the state file. It refuses any path whose last element is `server.cfg` (any case, trailing dots and spaces ignored). Warning messages are scrubbed: the absolute resources directory and home directory are replaced by name, and any other absolute path (`C:\`, `\\host`, `/a/b...`) by `<path>`.
 
 ## State file
 
@@ -104,6 +114,6 @@ Every list is an array, never `null`. The file holds resource names and planner 
 
 ## Trial loop
 
-`scan` fills the graph from a resources directory. `plan` asks the planner for the first set and writes the state file. The human applies that set and tries the crash. `record` appends the verdict to `history`, replays it through the planner, writes the state, and prints the next set, until one unit is left. `status` shows where the search stands. `export` (not implemented yet) writes the smallest set still marked crashing, plus its dependency closure.
+`scan` fills the graph from a resources directory. `plan` asks the planner for the first set and writes the state file. The human applies that set and tries the crash. `record` appends the verdict to `history`, replays it through the planner, writes the state, and prints the next set, until one unit is left. `status` shows where the search stands. `export` writes the current trial, or the smallest set still marked crashing with its dependency closure, as a cfg snippet and a shareable report.
 
 That is the whole program. No plugin host, no embedded server, no crash watcher in v1.

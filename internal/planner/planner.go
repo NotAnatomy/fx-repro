@@ -290,15 +290,22 @@ func (s *Search) names(units []int) []string {
 	return out
 }
 
-// trial enables the pins, the baseline units, and the tested units.
-func (s *Search) trial(id int, baseline, tested []int) Trial {
-	enable := append(append(append([]string{}, s.Pinned...), s.names(baseline)...), s.names(tested)...)
-	sort.Slice(enable, func(i, j int) bool {
-		if ri, rj := s.rank[enable[i]], s.rank[enable[j]]; ri != rj {
+// Order returns names sorted the way a trial's enable list is: dependencies
+// first, then by name.
+func (s *Search) Order(names []string) []string {
+	out := append([]string{}, names...)
+	sort.Slice(out, func(i, j int) bool {
+		if ri, rj := s.rank[out[i]], s.rank[out[j]]; ri != rj {
 			return ri < rj
 		}
-		return enable[i] < enable[j]
+		return out[i] < out[j]
 	})
+	return out
+}
+
+// trial enables the pins, the baseline units, and the tested units.
+func (s *Search) trial(id int, baseline, tested []int) Trial {
+	enable := s.Order(append(append(append([]string{}, s.Pinned...), s.names(baseline)...), s.names(tested)...))
 	on := map[string]bool{}
 	for _, name := range enable {
 		on[name] = true

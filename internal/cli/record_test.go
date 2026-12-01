@@ -361,7 +361,7 @@ func TestStatus(t *testing.T) {
 	status("Recorded: trial 1 works, trial 2 unknown, trial 3 ",
 		"Done after "+plural(len(doc.History), "trial", "trials")+": narrowed to hud.",
 		"Baseline kept enabled with it: core, ",
-		"fx-repro export will write this set (not implemented yet)")
+		"Next: write this set as a cfg snippet and a shareable report with\n  fx-repro export --state "+state+" "+tree)
 	if _, out, _ := run("status", "--state", state); strings.Contains(out, "waiting") || strings.Contains(out, "Next: start") {
 		t.Errorf("finished status still asks for a trial:\n%s", out)
 	}

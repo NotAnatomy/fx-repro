@@ -2,7 +2,7 @@
 
 Reduce a crashing FiveM (Cfx.re FXServer) server to a minimal, shareable reproduction, resource by resource.
 
-**Status: early, partly usable.** `scan` reads a resources folder and prints its dependency graph. `plan` proposes the next dependency-closed bisection trial and keeps a state file. `record` records each trial's verdict and prints the next trial, until one unit is left. `status` shows where the search stands. `export` prints `not implemented yet` and exits 1.
+**Status: early, usable end to end.** `scan` reads a resources folder and prints its dependency graph. `plan` proposes the next dependency-closed bisection trial and keeps a state file. `record` records each trial's verdict and prints the next trial, until one unit is left. `status` shows where the search stands. `export` writes the trial, or the result, as a cfg snippet and a shareable report.
 
 ## The problem
 
@@ -23,7 +23,25 @@ Read the server's resources and their manifests (`fxmanifest.lua` / `__resource.
 3. **Trial.** The human applies that set and tries to reproduce the crash.
 4. **Record.** The human marks the trial crash, works, or unknown.
 5. **Reduce.** `record` prints the next set. Repeat trial and record until one unit is left.
-6. **Export.** Write that set as a shareable repro.
+6. **Export.** Write that set as a cfg snippet and a shareable repro report.
+
+### Walkthrough
+
+```sh
+fx-repro scan resources            # check the dependency graph
+fx-repro plan resources            # trial 1; writes resources/.fx-repro/state.json
+fx-repro export resources          # writes resources/.fx-repro/trial.cfg and repro.md
+```
+
+Copy your `server.cfg` to a test cfg (say `test.cfg`), replace its `ensure` and `start` lines with `exec resources/.fx-repro/trial.cfg`, and start FXServer with `+exec test.cfg`. Your real `server.cfg` is not touched. Try the crash, then:
+
+```sh
+fx-repro record crash resources    # or works, or unknown; prints the next trial
+fx-repro export resources          # refresh trial.cfg for the next trial
+fx-repro status resources          # where the search stands
+```
+
+Repeat until `record` says the search is done. A last `export` writes the minimal set to `trial.cfg` and the report to share to `repro.md`.
 
 ## Usage
 
@@ -165,21 +183,65 @@ fx-repro status [--json] [--state <path>] [<resources-dir>]
 - It scans the resources again only to add a note when they changed since the plan (so `record` would refuse) or when the directory cannot be opened. Either way it still prints the state file and exits 0.
 - `--json` prints the state document plus `state_path`: the fields of `plan --json` without `missing` and `cycles`, since `status` reports the file as it is. Errors (exit 2 and 4) go to stderr as text, with nothing on stdout.
 
+### export
+
+```sh
+fx-repro export [--json] [--state <path>] [--cfg <path>] [--report <path>] [<resources-dir>]
+```
+
+`export` writes two files from the state file. It finds the state file and resources directory the same way as `record`, and never changes the state file.
+
+- **Cfg snippet** (`--cfg`, default `trial.cfg` next to the state file): a comment header, then `ensure` for each enabled resource (dependencies first) and `stop` for each disabled one. Paste it into a separate cfg or `exec` it from one; do not replace `server.cfg` with it. A name with a space or other special character is double-quoted; a name with a `"` or a control character cannot be a cfg argument and is written as a comment. Nothing else is written: no `server.cfg` keys, no license keys, no URLs.
+- **Repro report** (`--report`, default `repro.md` next to the state file): Markdown to paste on a forum or into an issue. It says whether the search is done, then lists what to enable and disable, the culprit or suspects, the baseline, the pins, the verdicts, the dependency edges among the enabled resources, and the planner and scan warnings.
+- **Which set.** While the search goes on, both files are the current trial, and the report says it is not a final repro. When it is done, they enable the pins, the baseline, and the resources it narrowed to, in dependency order, and stop every other candidate. That set is not always the last trial: after a `works` verdict, the culprit was found by elimination. When the crash did not reproduce, they are the last trial tested, and the report says no crashing set was found.
+- **Nothing private.** The report has resource names, paths relative to `<resources-dir>` (with `/`), edges, verdicts, and warnings. It never has the state file path or an absolute path: the resources directory and home directory in a warning become `<resources-dir>` and `<home>`, and any other absolute path becomes `<path>`.
+- `export` scans the resources again for paths and edges. If the directory cannot be opened, or changed since the plan, it still exports names from the state file, with a `resources_unavailable` or `resources_changed` warning and no paths or edges.
+- `-` writes the cfg (`--cfg -`) or the report (`--report -`) to stdout instead, and the summary goes to stderr. Both on stdout is a usage error.
+- **server.cfg.** `export` never creates, overwrites, or edits a file named `server.cfg` (any case, in any folder). Naming one with `--cfg` or `--report` is refused with exit 4 before anything is written. A file is written to a temporary file and renamed into place, so a link at the output path is replaced, not followed. `plan` and `record` refuse a `--state` named `server.cfg` the same way.
+
+### `export --json`
+
+`--json` prints the report as one JSON document instead of the summary; the cfg and Markdown files are still written. `--json` with `--cfg -` or `--report -` is a usage error. Errors (exit 2 and 4) go to stderr as text, with nothing on stdout. Every list is an array, never `null`. Abridged example (a search that narrowed to `my-hud`):
+
+```json
+{
+  "schema_version": 1,
+  "done": true,
+  "result": "repro",
+  "trial_id": 3,
+  "enable": ["my-core", "my-db", "my-hud"],
+  "disable": ["my-garage", "my-map"],
+  "pinned": ["my-core"],
+  "baseline": ["my-db"],
+  "suspects": ["my-hud"],
+  "history": [{ "id": 1, "verdict": "crash" }, { "id": 2, "verdict": "works" }, { "id": 3, "verdict": "works" }],
+  "resources": [{ "name": "my-hud", "path": "[gameplay]/my-hud" }],
+  "edges": [{ "from": "my-hud", "to": "my-core", "declared": "my-core" }],
+  "warnings": [{ "code": "parse_error", "resource": "my-db", "path": "[db]/my-db/fxmanifest.lua", "line": 7, "message": "unfinished string starting here" }]
+}
+```
+
+- `result` is `in_progress` (the current trial), `repro` (done; `enable` is the minimal crashing set), or `no_repro` (done without a crashing set; `enable` is the last trial).
+- `enable` is in dependency order; `disable` is sorted. `suspects` is the culprit when `result` is `repro`.
+- `resources` lists the enabled resources with their `path`, as in `scan --json`; it and `edges` are empty when the resources could not be scanned.
+- `warnings` has the plan's warnings, the scan's warnings (with `resource`, `path`, and `line` when they apply), and `resources_unavailable` or `resources_changed` from `export`.
+- There is no `root` or `state_path`: they are machine paths.
+- `schema_version` changes only when an existing field is removed or changes meaning.
+
 ### Exit codes
 
 | Code | Meaning |
 | --- | --- |
-| 0 | Success. For `scan` and `plan`: no missing dependencies or cycles. Warnings may still be listed. `record` and `status` exit 0 whenever they succeed. Help also exits 0. |
-| 1 | The command is not implemented yet (`export`). |
-| 2 | Usage error: unknown command or flag, wrong number of arguments, `--pin` of a resource that was not found, or a verdict that is not `crash`, `works`, or `unknown`. |
+| 0 | Success. For `scan` and `plan`: no missing dependencies or cycles. Warnings may still be listed. `record`, `status`, and `export` exit 0 whenever they succeed. Help also exits 0. |
+| 2 | Usage error: unknown command or flag, wrong number of arguments, `--pin` of a resource that was not found, a verdict that is not `crash`, `works`, or `unknown`, two `export` outputs on stdout, or two `export` outputs that are the same file. |
 | 3 | `scan` or `plan` finished and found missing dependencies or dependency cycles. `plan` still prints its trial and writes the state file. |
-| 4 | The resources directory does not exist, is not a directory, or cannot be read; the state file is missing, cannot be read or written, is invalid, or is for another resources directory (see `--fresh`); or `record` refused: the search is done, the trial already has a verdict, or the resources changed. |
+| 4 | The resources directory does not exist, is not a directory, or cannot be read; the state file is missing, cannot be read or written, is invalid, or is for another resources directory (see `--fresh`); `record` refused: the search is done, the trial already has a verdict, or the resources changed; or `export` refused a file named `server.cfg` or could not write a file. |
 
 ## Non-goals
 
 - No automatic client-crash detection. The human confirms whether a crash is real.
 - No redistribution of commercial or escrowed assets. An export names resources and dependency edges; it does not pack those files.
-- No export of secrets: `server.cfg` keys, license keys, database URLs, or connection strings.
+- No export of secrets: `server.cfg` keys, license keys, database URLs, or connection strings. fx-repro never reads or writes `server.cfg`.
 
 ## Neighbors
 
@@ -202,6 +264,7 @@ go build -o fx-repro ./cmd/fx-repro
 ./fx-repro plan --state /tmp/fx-repro-state.json tests/fixtures
 ./fx-repro record --state /tmp/fx-repro-state.json crash
 ./fx-repro status --state /tmp/fx-repro-state.json
+./fx-repro export --state /tmp/fx-repro-state.json --cfg -
 go test ./...
 ```
 
