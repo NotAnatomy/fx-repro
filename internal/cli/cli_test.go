@@ -39,14 +39,12 @@ func TestHelp(t *testing.T) {
 }
 
 func TestStubCommands(t *testing.T) {
-	for _, command := range []string{"record", "status", "export"} {
-		code, out, _ := run(command)
-		if code != ExitNotImplemented {
-			t.Errorf("%s exit code = %d, want %d", command, code, ExitNotImplemented)
-		}
-		if strings.TrimSpace(out) != NotImplemented {
-			t.Errorf("%s stdout = %q, want %q", command, out, NotImplemented)
-		}
+	code, out, _ := run("export")
+	if code != ExitNotImplemented {
+		t.Errorf("export exit code = %d, want %d", code, ExitNotImplemented)
+	}
+	if strings.TrimSpace(out) != NotImplemented {
+		t.Errorf("export stdout = %q, want %q", out, NotImplemented)
 	}
 }
 

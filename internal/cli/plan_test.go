@@ -182,7 +182,7 @@ func TestPlanFixturesHuman(t *testing.T) {
 		"Trial 1: enable 6, disable 6 (about 4 trials left, counting this one)",
 		"Enable (dependencies first)\n  fixture-base\n",
 		"State: " + state,
-		"fx-repro record crash|works|unknown",
+		"fx-repro record --state " + state + " crash|works|unknown " + fixtures,
 	} {
 		if !strings.Contains(out, want) {
 			t.Errorf("output missing %q:\n%s", want, out)
@@ -201,7 +201,7 @@ func TestPlanFixturesJSON(t *testing.T) {
 
 	root, _ := filepath.Abs(fixtures)
 	absState, _ := filepath.Abs(state)
-	if doc.SchemaVersion != 1 || doc.Root != filepath.ToSlash(root) || doc.StatePath != filepath.ToSlash(absState) {
+	if dir, _ := rootDir(state, doc.Root); doc.SchemaVersion != 1 || dir != root || doc.StatePath != filepath.ToSlash(absState) {
 		t.Errorf("schema_version=%d root=%q state_path=%q", doc.SchemaVersion, doc.Root, doc.StatePath)
 	}
 	if len(doc.Candidates) != 12 || len(doc.Pinned) != 0 || len(doc.Units) != 11 || doc.Done || doc.StepsEstimated != 4 {
@@ -299,27 +299,7 @@ func TestPlanPinsAndClosure(t *testing.T) {
 
 	// Walk a whole search with a fake crash in garage: every trial is
 	// closed, and garage's provider is enabled whenever garage is.
-	for i := 0; !doc.Done; i++ {
-		if i > 4 {
-			t.Fatalf("no result after %d trials", i)
-		}
-		checkClosed(t, deps, doc.Trial.Enable)
-		verdict := "works"
-		for _, name := range doc.Trial.Enable {
-			if name == "garage" {
-				verdict = "crash"
-			}
-		}
-		st, err := history.Read(state)
-		if err != nil {
-			t.Fatal(err)
-		}
-		st.History = append(st.History, history.Entry{ID: st.Trial.ID, Verdict: verdict})
-		if err := history.Write(state, st); err != nil {
-			t.Fatal(err)
-		}
-		doc = planJSONRun(t, ExitIssues, "--state", state, tree)
-	}
+	doc = bisect(t, deps, "garage", doc, "--state", state)
 	if !reflect.DeepEqual(doc.Suspects, []string{"garage"}) {
 		t.Errorf("narrowed to %v, want garage", doc.Suspects)
 	}
@@ -351,12 +331,25 @@ func TestPlanStateLifecycle(t *testing.T) {
 		t.Errorf("scan after plan:\n%s", out)
 	}
 
-	// Rerunning, or planning the same tree into another file, gives the same state.
+	// Rerunning, or planning the same tree into another file, gives the same
+	// state; only root differs, since it is relative to the state file.
 	run("plan", tree)
 	other := filepath.Join(t.TempDir(), "other.json")
 	run("plan", "--state", other, tree)
-	if read(defaultState) != first || read(other) != first {
-		t.Errorf("plan is not deterministic and idempotent:\n%s\n%s", first, read(other))
+	if read(defaultState) != first {
+		t.Errorf("plan is not idempotent:\n%s\n%s", first, read(defaultState))
+	}
+	a, errA := history.Read(defaultState)
+	b, errB := history.Read(other)
+	if errA != nil || errB != nil {
+		t.Fatal(errA, errB)
+	}
+	if dir, _ := rootDir(other, b.Root); a.Root != ".." || dir != tree {
+		t.Errorf("roots = %q, %q (resolves to %s)", a.Root, b.Root, dir)
+	}
+	b.Root = a.Root
+	if !reflect.DeepEqual(a, b) {
+		t.Errorf("plan is not deterministic:\n%+v\n%+v", a, b)
 	}
 
 	trial1 := planJSONRun(t, ExitIssues, tree).Trial

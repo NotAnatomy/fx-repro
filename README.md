@@ -2,7 +2,7 @@
 
 Reduce a crashing FiveM (Cfx.re FXServer) server to a minimal, shareable reproduction, resource by resource.
 
-**Status: early, partly usable.** `scan` reads a resources folder and prints its dependency graph. `plan` proposes the next dependency-closed bisection trial and keeps a state file. `record`, `status`, and `export` print `not implemented yet` and exit 1, so verdicts cannot be recorded from the CLI yet.
+**Status: early, partly usable.** `scan` reads a resources folder and prints its dependency graph. `plan` proposes the next dependency-closed bisection trial and keeps a state file. `record` records each trial's verdict and prints the next trial, until one unit is left. `status` shows where the search stands. `export` prints `not implemented yet` and exits 1.
 
 ## The problem
 
@@ -22,7 +22,7 @@ Read the server's resources and their manifests (`fxmanifest.lua` / `__resource.
 2. **Plan.** Propose the next reduced set. The set stays closed under required dependencies.
 3. **Trial.** The human applies that set and tries to reproduce the crash.
 4. **Record.** The human marks the trial crash, works, or unknown.
-5. **Reduce.** Repeat plan and record until the crashing set is minimal.
+5. **Reduce.** `record` prints the next set. Repeat trial and record until one unit is left.
 6. **Export.** Write that set as a shareable repro.
 
 ## Usage
@@ -91,7 +91,7 @@ fx-repro scan [--json] <resources-dir>
 fx-repro plan [--json] [--pin <name>]... [--state <path>] [--fresh] <resources-dir>
 ```
 
-`plan` scans `<resources-dir>` the same way as `scan`, then prints one trial: the resources to enable and the resources to disable. Apply it, try the crash, and (once `record` exists) record `crash`, `works`, or `unknown`. fx-repro assumes the server crashes with every resource enabled.
+`plan` scans `<resources-dir>` the same way as `scan`, then prints one trial: the resources to enable and the resources to disable. Apply it, try the crash, and run `record` with `crash`, `works`, or `unknown`. fx-repro assumes the server crashes with every resource enabled.
 
 - Every enabled resource has its dependencies enabled, including a resource that `provide`s a dependency. System resources (`chat`, `monitor`, `webpack`, `yarn`) are not in the lists; FXServer supplies them.
 - Resources in a dependency cycle are one unit: enabled or disabled together. `plan` warns about each cycle.
@@ -104,6 +104,7 @@ fx-repro plan [--json] [--pin <name>]... [--state <path>] [--fresh] <resources-d
 
 The plan is saved to `<resources-dir>/.fx-repro/state.json` (or `--state <path>`); the folder is created as needed. FXServer and `scan` skip hidden folders, and `.fx-repro/` is in this repo's `.gitignore`. The file holds resource names and planner metadata only: no file contents, no `server.cfg` values.
 
+- `root` is stored relative to the state file's folder when possible (`..` for the default path), so moving the whole server folder keeps the plan. Older files with an absolute `root` still load.
 - Running `plan` again prints the same trial until a verdict is recorded for it; then it prints the next one.
 - The plan keeps its pins, so `--pin` may be left out on later runs. Different pins, a state file for another folder, a changed set of resources or dependencies, or a corrupt file is an error (exit 4). `--fresh` discards the file and starts over.
 
@@ -111,12 +112,12 @@ The format is documented in [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md#state-fi
 
 ### `plan --json`
 
-`--json` prints the state document plus `state_path`, `missing`, and `cycles` (abridged example below). Errors (exit 2 and 4) go to stderr as text, with nothing on stdout. Every list is an array, never `null`. `root` and `state_path` are absolute and use `/`.
+`--json` prints the state document plus `state_path`, `missing`, and `cycles` (abridged example below). Errors (exit 2 and 4) go to stderr as text, with nothing on stdout. Every list is an array, never `null`. `root` is relative to the state file's folder (or absolute, when no relative path exists, such as another drive on Windows); `state_path` is absolute. Both use `/`.
 
 ```json
 {
   "schema_version": 1,
-  "root": "C:/FXServer/server-data/resources",
+  "root": "..",
   "pinned": ["my-core"],
   "candidates": ["my-db", "my-garage", "my-hud", "my-map"],
   "units": [{ "resources": ["my-db"] }, { "resources": ["my-garage"] }, { "resources": ["my-hud"] }, { "resources": ["my-map"] }],
@@ -138,15 +139,41 @@ The format is documented in [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md#state-fi
 - `warnings[].code` is one of `cycle`, `missing_dependency`, `pinned_dependency`, `pinned_cycle`, `uneven_split`, `single_unit`, or `scan_warnings` (the scan had warnings; run `scan` to see them).
 - `schema_version` changes only when an existing field is removed or changes meaning.
 
+### record
+
+```sh
+fx-repro record [--json] [--state <path>] <crash|works|unknown> [<resources-dir>]
+```
+
+`record` gives the current trial its verdict, advances the search, saves the state file, and prints the next trial. When one unit is left, it names it: that unit, with the pins and the baseline enabled, is the crash. If the last trial with every candidate enabled worked, the crash did not reproduce.
+
+- `crash`: the crash happened with only the trial's resources enabled. `works`: it did not. `unknown`: the trial could not be judged; the next trial repeats the same sets under a new id. Verdicts are exactly these lowercase words.
+- The state file is `--state <path>`, else `<resources-dir>/.fx-repro/state.json`, else `./.fx-repro/state.json`. Without `<resources-dir>`, the state file's `root` is used. A `<resources-dir>` that is not the plan's root is an error (exit 4).
+- `record` scans the resources again. If they or their dependencies changed since the plan, it refuses (exit 4); start over with `plan --fresh`.
+- Each trial gets one verdict. `record` refuses (exit 4) when the trial already has one, or the search is done. It never overwrites a verdict.
+- With no state file, run `plan` first. `record` does not take `--pin` or `--fresh`.
+- `--json` prints the same document as `plan --json`, for the new state. Errors (exit 2 and 4) go to stderr as text, with nothing on stdout.
+
+### status
+
+```sh
+fx-repro status [--json] [--state <path>] [<resources-dir>]
+```
+
+`status` prints the plan's resources, the verdicts so far, the warnings, and either the current trial with its suspects and the estimated trials left, or the result when the search is done. It finds the state file and resources directory the same way as `record`, and never writes the file.
+
+- It scans the resources again only to add a note when they changed since the plan (so `record` would refuse) or when the directory cannot be opened. Either way it still prints the state file and exits 0.
+- `--json` prints the state document plus `state_path`: the fields of `plan --json` without `missing` and `cycles`, since `status` reports the file as it is. Errors (exit 2 and 4) go to stderr as text, with nothing on stdout.
+
 ### Exit codes
 
 | Code | Meaning |
 | --- | --- |
-| 0 | Success. For `scan` and `plan`: no missing dependencies or cycles. Warnings may still be listed. Help also exits 0. |
-| 1 | The command is not implemented yet (`record`, `status`, `export`). |
-| 2 | Usage error: unknown command or flag, wrong number of arguments, or `--pin` of a resource that was not found. |
+| 0 | Success. For `scan` and `plan`: no missing dependencies or cycles. Warnings may still be listed. `record` and `status` exit 0 whenever they succeed. Help also exits 0. |
+| 1 | The command is not implemented yet (`export`). |
+| 2 | Usage error: unknown command or flag, wrong number of arguments, `--pin` of a resource that was not found, or a verdict that is not `crash`, `works`, or `unknown`. |
 | 3 | `scan` or `plan` finished and found missing dependencies or dependency cycles. `plan` still prints its trial and writes the state file. |
-| 4 | The resources directory does not exist, is not a directory, or cannot be read; or the state file cannot be read or written, or is invalid (see `--fresh`). |
+| 4 | The resources directory does not exist, is not a directory, or cannot be read; the state file is missing, cannot be read or written, is invalid, or is for another resources directory (see `--fresh`); or `record` refused: the search is done, the trial already has a verdict, or the resources changed. |
 
 ## Non-goals
 
@@ -173,6 +200,8 @@ Requires Go 1.22.
 go build -o fx-repro ./cmd/fx-repro
 ./fx-repro scan tests/fixtures
 ./fx-repro plan --state /tmp/fx-repro-state.json tests/fixtures
+./fx-repro record --state /tmp/fx-repro-state.json crash
+./fx-repro status --state /tmp/fx-repro-state.json
 go test ./...
 ```
 
