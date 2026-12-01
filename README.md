@@ -2,7 +2,7 @@
 
 Reduce a crashing FiveM (Cfx.re FXServer) server to a minimal, shareable reproduction, resource by resource.
 
-**Status: early, partly usable.** `scan` reads a resources folder and prints its dependency graph. `plan`, `record`, `status`, and `export` print `not implemented yet` and exit 1.
+**Status: early, partly usable.** `scan` reads a resources folder and prints its dependency graph. `plan` proposes the next dependency-closed bisection trial and keeps a state file. `record`, `status`, and `export` print `not implemented yet` and exit 1, so verdicts cannot be recorded from the CLI yet.
 
 ## The problem
 
@@ -27,6 +27,8 @@ Read the server's resources and their manifests (`fxmanifest.lua` / `__resource.
 
 ## Usage
 
+### scan
+
 ```sh
 fx-repro scan [--json] <resources-dir>
 ```
@@ -42,17 +44,7 @@ fx-repro scan [--json] <resources-dir>
 - Links that resolve outside `<resources-dir>` are not followed.
 - A manifest fx-repro cannot read, or a folder with no manifest, is a warning. The scan keeps going.
 
-### Exit codes
-
-| Code | Meaning |
-| --- | --- |
-| 0 | Success. For `scan`: no missing dependencies or cycles. Warnings may still be listed. Help also exits 0. |
-| 1 | The command is not implemented yet (`plan`, `record`, `status`, `export`). |
-| 2 | Usage error: unknown command or flag, or wrong number of arguments. |
-| 3 | `scan` finished and found missing dependencies or dependency cycles. |
-| 4 | The resources directory does not exist, is not a directory, or cannot be read. |
-
-### `--json`
+### `scan --json`
 
 `--json` prints one JSON document on stdout (abridged example below: only one of the three resources is shown). Errors (exit 2 and 4) go to stderr as text, with nothing on stdout. Every list is an array, never `null`. Resources are sorted by name; `path` is relative to `<resources-dir>` and always uses `/`.
 
@@ -93,6 +85,69 @@ fx-repro scan [--json] <resources-dir>
 - `warnings[].code` is one of `no_manifest`, `both_manifests`, `category_manifest`, `duplicate_resource`, `system_resource_folder`, `outside_root`, `symlink_loop`, `unreadable`, `manifest_too_large`, `parse_error`, `non_literal`, `ignored_directive`, `conditional_directive`, or `directive_in_function`. `resource` and `line` are omitted when they do not apply.
 - `schema_version` changes only when an existing field is removed or changes meaning.
 
+### plan
+
+```sh
+fx-repro plan [--json] [--pin <name>]... [--state <path>] [--fresh] <resources-dir>
+```
+
+`plan` scans `<resources-dir>` the same way as `scan`, then prints one trial: the resources to enable and the resources to disable. Apply it, try the crash, and (once `record` exists) record `crash`, `works`, or `unknown`. fx-repro assumes the server crashes with every resource enabled.
+
+- Every enabled resource has its dependencies enabled, including a resource that `provide`s a dependency. System resources (`chat`, `monitor`, `webpack`, `yarn`) are not in the lists; FXServer supplies them.
+- Resources in a dependency cycle are one unit: enabled or disabled together. `plan` warns about each cycle.
+- A missing dependency is a warning. The resource that needs it is still a candidate, but FXServer will not start it.
+- `--pin <name>` keeps a resource enabled in every trial and out of the search. Repeat it or use commas: `--pin core --pin map,voice`. Pinning a resource also pins everything it depends on (and so the rest of its cycle), with a warning. Nothing is pinned unless you ask. A name that is not a scanned resource is a usage error.
+- The first trial enables a dependency-closed half of the candidates. Resources are put in dependency order (dependencies first; ties go to the smallest name), and the trial enables the prefix of that order whose size is closest to half. Expect about `ceil(log2(units))` trials; cycles that cannot be split make it less exact.
+- After `crash`, the suspects shrink to what the trial enabled. After `works`, what the trial enabled stays on as a baseline and the suspects become what it disabled. After `unknown`, the same sets are proposed again under the next trial id. The search is done when one unit is left.
+
+#### State file
+
+The plan is saved to `<resources-dir>/.fx-repro/state.json` (or `--state <path>`); the folder is created as needed. FXServer and `scan` skip hidden folders, and `.fx-repro/` is in this repo's `.gitignore`. The file holds resource names and planner metadata only: no file contents, no `server.cfg` values.
+
+- Running `plan` again prints the same trial until a verdict is recorded for it; then it prints the next one.
+- The plan keeps its pins, so `--pin` may be left out on later runs. Different pins, a state file for another folder, a changed set of resources or dependencies, or a corrupt file is an error (exit 4). `--fresh` discards the file and starts over.
+
+The format is documented in [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md#state-file).
+
+### `plan --json`
+
+`--json` prints the state document plus `state_path`, `missing`, and `cycles` (abridged example below). Errors (exit 2 and 4) go to stderr as text, with nothing on stdout. Every list is an array, never `null`. `root` and `state_path` are absolute and use `/`.
+
+```json
+{
+  "schema_version": 1,
+  "root": "C:/FXServer/server-data/resources",
+  "pinned": ["my-core"],
+  "candidates": ["my-db", "my-garage", "my-hud", "my-map"],
+  "units": [{ "resources": ["my-db"] }, { "resources": ["my-garage"] }, { "resources": ["my-hud"] }, { "resources": ["my-map"] }],
+  "trial": { "id": 1, "enable": ["my-core", "my-db", "my-garage"], "disable": ["my-hud", "my-map"] },
+  "history": [],
+  "baseline": [],
+  "suspects": ["my-db", "my-garage", "my-hud", "my-map"],
+  "done": false,
+  "steps_estimated": 2,
+  "warnings": [{ "code": "missing_dependency", "message": "my-hud needs \"my-missing\", which no scanned resource is named or provides; FXServer will not start my-hud" }],
+  "state_path": "C:/FXServer/server-data/resources/.fx-repro/state.json",
+  "missing": [{ "resource": "my-hud", "dependency": "my-missing" }],
+  "cycles": []
+}
+```
+
+- `trial.enable` is in dependency order (dependencies first), then by name. `trial.disable` is sorted by name.
+- `missing` and `cycles` have the same shape as in `scan --json`.
+- `warnings[].code` is one of `cycle`, `missing_dependency`, `pinned_dependency`, `pinned_cycle`, `uneven_split`, `single_unit`, or `scan_warnings` (the scan had warnings; run `scan` to see them).
+- `schema_version` changes only when an existing field is removed or changes meaning.
+
+### Exit codes
+
+| Code | Meaning |
+| --- | --- |
+| 0 | Success. For `scan` and `plan`: no missing dependencies or cycles. Warnings may still be listed. Help also exits 0. |
+| 1 | The command is not implemented yet (`record`, `status`, `export`). |
+| 2 | Usage error: unknown command or flag, wrong number of arguments, or `--pin` of a resource that was not found. |
+| 3 | `scan` or `plan` finished and found missing dependencies or dependency cycles. `plan` still prints its trial and writes the state file. |
+| 4 | The resources directory does not exist, is not a directory, or cannot be read; or the state file cannot be read or written, or is invalid (see `--fresh`). |
+
 ## Non-goals
 
 - No automatic client-crash detection. The human confirms whether a crash is real.
@@ -117,6 +172,7 @@ Requires Go 1.22.
 ```sh
 go build -o fx-repro ./cmd/fx-repro
 ./fx-repro scan tests/fixtures
+./fx-repro plan --state /tmp/fx-repro-state.json tests/fixtures
 go test ./...
 ```
 

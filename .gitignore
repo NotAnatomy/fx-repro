@@ -13,3 +13,6 @@ go.work.sum
 
 # Editor and OS
 .DS_Store
+
+# fx-repro plan state
+.fx-repro/
