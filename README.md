@@ -2,7 +2,7 @@
 
 Reduce a crashing FiveM (Cfx.re FXServer) server to a minimal, shareable reproduction, resource by resource.
 
-**Status: early scaffold, not usable yet.** The CLI builds and prints help. `scan`, `plan`, `record`, `status`, and `export` print `not implemented yet`.
+**Status: early, partly usable.** `scan` reads a resources folder and prints its dependency graph. `plan`, `record`, `status`, and `export` print `not implemented yet` and exit 1.
 
 ## The problem
 
@@ -24,6 +24,74 @@ Read the server's resources and their manifests (`fxmanifest.lua` / `__resource.
 4. **Record.** The human marks the trial crash, works, or unknown.
 5. **Reduce.** Repeat plan and record until the crashing set is minimal.
 6. **Export.** Write that set as a shareable repro.
+
+## Usage
+
+```sh
+fx-repro scan [--json] <resources-dir>
+```
+
+`scan` finds resources the way FXServer does and prints each resource, its dependency edges, missing dependencies, dependency cycles, and warnings.
+
+- A folder named in square brackets, like `[gameplay]`, is a category. Its contents are scanned to any depth. Any other folder is one resource, named after the folder (not after a `name` line in the manifest). fx-repro does not look for resources inside a resource folder.
+- `fxmanifest.lua` is read when present; otherwise `__resource.lua`. With both, only `fxmanifest.lua` counts.
+- Manifests are read as text. Lua is never run.
+- `dependency 'x'`, `dependency("x")`, `dependency { ... }`, and `dependencies { ... }` declare dependencies, with any quoting (`'`, `"`, `[[ ]]`). Commented-out lines do not count. `dependencies 'x'` (plural with a single string) is a warning: FXServer never reads it.
+- A dependency is satisfied by a resource of that name, by a resource bundled with FXServer (`chat`, `monitor`, `webpack`, `yarn`), or by a resource that declares `provide 'x'`. Values starting with `/`, such as `/server:5848` or `/onesync`, are server constraints and are listed, not resolved.
+- `.git`, hidden folders, and `txadmin` are skipped. `chat`, `yarn`, and `webpack` folders are skipped with a warning, because FXServer uses its own copies.
+- Links that resolve outside `<resources-dir>` are not followed.
+- A manifest fx-repro cannot read, or a folder with no manifest, is a warning. The scan keeps going.
+
+### Exit codes
+
+| Code | Meaning |
+| --- | --- |
+| 0 | Success. For `scan`: no missing dependencies or cycles. Warnings may still be listed. Help also exits 0. |
+| 1 | The command is not implemented yet (`plan`, `record`, `status`, `export`). |
+| 2 | Usage error: unknown command or flag, or wrong number of arguments. |
+| 3 | `scan` finished and found missing dependencies or dependency cycles. |
+| 4 | The resources directory does not exist, is not a directory, or cannot be read. |
+
+### `--json`
+
+`--json` prints one JSON document on stdout (abridged example below: only one of the three resources is shown). Errors (exit 2 and 4) go to stderr as text, with nothing on stdout. Every list is an array, never `null`. Resources are sorted by name; `path` is relative to `<resources-dir>` and always uses `/`.
+
+```json
+{
+  "schema_version": 1,
+  "root": "resources",
+  "summary": { "ok": false, "resources": 3, "edges": 2, "missing": 1, "cycles": 0, "warnings": 1 },
+  "resources": [
+    {
+      "name": "my-hud",
+      "path": "[gameplay]/my-hud",
+      "categories": ["[gameplay]"],
+      "manifest": "fxmanifest.lua",
+      "dependencies": [
+        { "name": "my-core", "status": "resolved", "target": "my-core" },
+        { "name": "mysql-async", "status": "provided", "target": "my-db" },
+        { "name": "my-missing", "status": "missing" }
+      ],
+      "constraints": ["/server:5848"],
+      "provides": [],
+      "dependents": []
+    }
+  ],
+  "edges": [
+    { "from": "my-hud", "to": "my-core", "declared": "my-core" },
+    { "from": "my-hud", "to": "my-db", "declared": "mysql-async" }
+  ],
+  "missing": [{ "resource": "my-hud", "dependency": "my-missing" }],
+  "cycles": [],
+  "warnings": [{ "code": "parse_error", "resource": "my-db", "path": "[db]/my-db/fxmanifest.lua", "line": 7, "message": "unfinished string starting here" }]
+}
+```
+
+- `status` is `resolved`, `provided` (another resource `provide`s the name), `system` (bundled with FXServer), or `missing`. `target` is omitted when missing.
+- `edges` link scanned resources only. `declared` is the name in the manifest, which differs from `to` when it resolved through `provide`.
+- A cycle looks like `{ "resources": ["a", "b"], "path": ["a", "b", "a"] }`: `resources` is a group that all depend on each other, sorted; `path` is one concrete loop through them. A resource that depends on itself is a cycle of one.
+- `warnings[].code` is one of `no_manifest`, `both_manifests`, `category_manifest`, `duplicate_resource`, `system_resource_folder`, `outside_root`, `symlink_loop`, `unreadable`, `manifest_too_large`, `parse_error`, `non_literal`, `ignored_directive`, `conditional_directive`, or `directive_in_function`. `resource` and `line` are omitted when they do not apply.
+- `schema_version` changes only when an existing field is removed or changes meaning.
 
 ## Non-goals
 
@@ -48,7 +116,7 @@ Requires Go 1.22.
 
 ```sh
 go build -o fx-repro ./cmd/fx-repro
-./fx-repro
+./fx-repro scan tests/fixtures
 go test ./...
 ```
 
