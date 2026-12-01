@@ -14,16 +14,16 @@ The search shape — bisection that keeps required dependencies enabled, driven 
 
 ## Modules
 
-These packages are the planned layout. `cmd/fx-repro`, `internal/cli`, `internal/manifest`, and `internal/graph` exist today; `scan` is the only implemented command.
+These packages are the planned layout. All but `internal/export` exist today; `scan` and `plan` are the implemented commands.
 
 | Package | Job |
 | --- | --- |
 | `cmd/fx-repro` | Process entry point. Calls `internal/cli`. |
-| `internal/cli` | Argument parsing, exit codes, and output: `scan` (human summary or `--json`); `plan`, `record`, `status`, `export` stubs. |
+| `internal/cli` | Argument parsing, exit codes, and output: `scan` and `plan` (human summary or `--json`); `record`, `status`, `export` stubs. |
 | `internal/manifest` | Find resource folders the way FXServer does, and read `fxmanifest.lua` / `__resource.lua` as text for `dependency` and `provide` values. Never execute Lua. |
 | `internal/graph` | Resources and their `dependency` / `dependencies` edges, resolved by name, FXServer system resource, or `provide`. Reports missing dependencies and cycles (strongly connected components). |
-| `internal/planner` | Delta-debugging / bisection. A trial set stays closed under required dependencies: enabling a resource enables what it requires, and a required resource stays while a dependent is still on. |
-| `internal/history` | Local record of each trial (`crash`, `works`, `unknown`) so a run can resume. |
+| `internal/planner` | Bisection. A trial set stays closed under required dependencies: enabling a resource enables what it requires, and a required resource stays while a dependent is still on. Replays recorded verdicts to find the next trial. |
+| `internal/history` | The versioned state file: search space, current trial, and each verdict (`crash`, `works`, `unknown`), so a run can resume. |
 | `internal/export` | Minimal shareable repro: resource names and dependency edges. No commercial or escrowed file bytes. No `server.cfg` secrets, license keys, or connection strings. |
 
 ## Scan rules
@@ -42,8 +42,62 @@ fx-repro's own additions: it never follows a link that resolves outside the scan
 
 FXServer starts a dependency that is already `Starting` without error, so a cycle does not by itself stop a server. `scan` still reports cycles: every resource in one has to be enabled or disabled together, which the planner must know.
 
+## Plan rules
+
+`plan` builds on the resolved graph from `scan`; it does not read manifests itself.
+
+- **Units.** Each dependency cycle (a strongly connected component from `graph.Cycles`) is one unit; every other resource is a unit of one. A unit is enabled or disabled as a whole.
+- **Pins.** Pinned resources are enabled in every trial and are never suspects. A pin pulls in everything it depends on, transitively, which covers the rest of its cycle; each added pin is a warning. Nothing is pinned by default.
+- **Candidates.** Every scanned resource that is not pinned. System resources and missing names are never candidates and never appear in a trial.
+- **Order.** Units are sorted dependencies first (Kahn's algorithm). When several are ready, the unit with the smallest first member name goes next. Within a unit, names are sorted. `trial.enable` uses this order.
+- **Split.** Given suspect units S in that order, the trial tests the prefix of S whose resource count is closest to half of S, never empty and never all of S; a tie goes to the larger prefix. A prefix of a dependency order is closed, so no closure step is needed. If cycles make an even half impossible, the trial says so (`uneven_split`). One unit cannot be split; the trial enables it whole (`single_unit`).
+- **Search.** fx-repro assumes the full set crashes. Pins P, baseline B (initially empty), suspects S (initially all candidates). A trial enables P ∪ B ∪ H, with H the split of S, and disables every other candidate. `crash`: S becomes H. `works`: B becomes B ∪ H and S becomes S \ H. `unknown`: nothing changes; the same sets are proposed under the next trial id. P ∪ B ∪ S is always closed, so dependencies of the remaining suspects that sit in B stay enabled.
+- **Done.** When S is empty, or one unit is left after at least one `crash` or `works`. The answer is S, given P and B enabled. `trial` then stays the last trial that got a verdict (or, with no candidates at all, a trial 1 that enables only the pins).
+- **Estimate.** `steps_estimated` is `ceil(log2(units in S))`, at least 1, counting the current trial; 0 when done. It is an estimate: uneven splits and `unknown` verdicts add trials.
+- **Replay.** The next trial is a pure function of the units, the pins, and the list of verdicts. Rerunning `plan` with the same inputs writes the same state.
+
+`plan` exits 3 for missing dependencies or cycles, like `scan`, but still writes the state and prints the trial. It refuses an existing state file (exit 4, unless `--fresh`) when it is corrupt, has another `schema_version`, is for another `root`, was planned with other pins, or no longer matches the scanned resources and units.
+
+## State file
+
+Default path `<resources-dir>/.fx-repro/state.json`; `--state <path>` overrides it. FXServer and `scan` skip the hidden `.fx-repro` folder. The file is written to a temporary file in the same folder and renamed into place.
+
+```json
+{
+  "schema_version": 1,
+  "root": "C:/FXServer/server-data/resources",
+  "pinned": ["my-core"],
+  "candidates": ["cyc-a", "cyc-b", "my-db", "my-hud"],
+  "units": [{ "resources": ["cyc-a", "cyc-b"] }, { "resources": ["my-db"] }, { "resources": ["my-hud"] }],
+  "trial": { "id": 2, "enable": ["my-core", "cyc-a", "cyc-b", "my-db"], "disable": ["my-hud"] },
+  "history": [{ "id": 1, "verdict": "works" }],
+  "baseline": ["cyc-a", "cyc-b"],
+  "suspects": ["my-db", "my-hud"],
+  "done": false,
+  "steps_estimated": 1,
+  "warnings": [{ "code": "cycle", "message": "cyc-a and cyc-b depend on each other; they are always enabled or disabled together" }]
+}
+```
+
+| Field | Meaning |
+| --- | --- |
+| `schema_version` | `1`. Changes only when an existing field is removed or changes meaning. |
+| `root` | Absolute path of `<resources-dir>`, with `/`. |
+| `pinned` | Pinned resources, including what pins pulled in. Sorted. |
+| `candidates` | Every other scanned resource. Sorted. |
+| `units` | Candidate units in dependency order; members sorted. |
+| `trial` | `id` (from 1), `enable` (pins and tested resources, dependency order), `disable` (every other candidate, sorted). |
+| `history` | One entry per trial, in order: `{"id": n, "verdict": "crash" \| "works" \| "unknown"}`. Ids are 1, 2, 3, ... `record` will append here. |
+| `baseline` | Candidates kept on because a trial with them worked. Sorted. |
+| `suspects` | Candidates that may still hold the cause. Sorted. |
+| `done` | The search cannot narrow further. |
+| `steps_estimated` | Trials left, counting the current one; see Plan rules. |
+| `warnings` | `{code, message}`, the same as `plan --json`. |
+
+Every list is an array, never `null`. The file holds resource names and planner metadata only: no file contents, no `server.cfg` values, license keys, or connection strings. When `trial.id` has an entry in `history` and `done` is false, the next `plan` run advances; otherwise it reprints the same trial. `warnings` are recomputed on every run.
+
 ## Trial loop
 
-`scan` fills the graph from a resources directory. `plan` asks the planner for the next set. The human applies that set and tries the crash. `record` stores the verdict. `plan` repeats on what is still unknown. `export` writes the smallest set still marked crashing, plus its dependency closure.
+`scan` fills the graph from a resources directory. `plan` asks the planner for the next set and writes the state file. The human applies that set and tries the crash. `record` (not implemented yet) appends the verdict to `history`. `plan` replays the history and proposes the next set. `export` writes the smallest set still marked crashing, plus its dependency closure.
 
 That is the whole program. No plugin host, no embedded server, no crash watcher in v1.
