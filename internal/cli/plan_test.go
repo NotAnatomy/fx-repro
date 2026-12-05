@@ -150,6 +150,10 @@ func TestPlanIOErrors(t *testing.T) {
 	}
 	check("state under a file", "state file", "--state", filepath.Join(file, "state.json"), fixtures)
 	check("write under a file", "cannot write state file", "--fresh", "--state", filepath.Join(file, "state.json"), fixtures)
+	check("state named server.cfg", "never writes a file named server.cfg", "--fresh", "--state", file, fixtures)
+	if readFile(t, file) != "" {
+		t.Errorf("plan wrote server.cfg")
+	}
 
 	tree := writeTree(t, map[string]string{"a": ""})
 	for name, content := range map[string]string{

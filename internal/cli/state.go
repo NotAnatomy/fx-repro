@@ -14,23 +14,27 @@ import (
 	"github.com/Anatomydotexe/fx-repro/internal/planner"
 )
 
-// flags are the parsed arguments of plan, record, and status.
+// flags are the parsed arguments of plan, record, status, and export.
 type flags struct {
 	asJSON bool
 	fresh  bool
 	pins   []string
 	state  string
+	cfg    string
+	report string
 	args   []string // positional
 }
 
-// parseFlags reads the flags of plan, record, and status; --pin and --fresh
-// are plan only. When ok is false, help or a usage error was printed and
-// code is the exit code.
+// parseFlags reads the flags of plan, record, status, and export; --pin and
+// --fresh are plan only, --cfg and --report export only. When ok is false,
+// help or a usage error was printed and code is the exit code.
 func parseFlags(cmd, help string, args []string, stdout, stderr io.Writer) (f flags, code int, ok bool) {
-	isPlan := cmd == "plan"
+	isPlan, isExport := cmd == "plan", cmd == "export"
 	for i := 0; i < len(args); i++ {
 		a := args[i]
 		flag, value, hasValue := strings.Cut(a, "=")
+		name, dashed := strings.CutPrefix(flag, "-")
+		name = strings.TrimPrefix(name, "-")
 		switch {
 		case a == "--":
 			f.args = append(f.args, args[i+1:]...)
@@ -42,7 +46,7 @@ func parseFlags(cmd, help string, args []string, stdout, stderr io.Writer) (f fl
 			f.asJSON = true
 		case isPlan && (a == "--fresh" || a == "-fresh"):
 			f.fresh = true
-		case flag == "--state" || flag == "-state" || isPlan && (flag == "--pin" || flag == "-pin"):
+		case dashed && (name == "state" || isPlan && name == "pin" || isExport && (name == "cfg" || name == "report")):
 			if !hasValue {
 				if i+1 == len(args) {
 					return f, usage(stderr, cmd, help, "%s needs a value", flag), false
@@ -50,11 +54,18 @@ func parseFlags(cmd, help string, args []string, stdout, stderr io.Writer) (f fl
 				i++
 				value = args[i]
 			}
-			if strings.HasSuffix(flag, "state") {
+			if name != "pin" {
 				if value == "" {
 					return f, usage(stderr, cmd, help, "%s needs a path", flag), false
 				}
-				f.state = value
+				switch name {
+				case "state":
+					f.state = value
+				case "cfg":
+					f.cfg = value
+				default:
+					f.report = value
+				}
 				continue
 			}
 			before := len(f.pins)
@@ -110,8 +121,9 @@ func rootDir(statePath, root string) (string, error) {
 	return filepath.Abs(filepath.Join(filepath.Dir(statePath), root))
 }
 
-// sameDir reports whether two absolute paths name the same directory.
-func sameDir(a, b string) bool {
+// samePath reports whether two absolute paths name the same file or
+// directory.
+func samePath(a, b string) bool {
 	if a == b {
 		return true
 	}
@@ -131,7 +143,7 @@ func checkRoot(st *history.State, statePath, dir string) error {
 	if err != nil {
 		return err
 	}
-	if !sameDir(root, abs) {
+	if !samePath(root, abs) {
 		return fmt.Errorf("state file %q is for %s, not %s", statePath, root, abs)
 	}
 	return nil
@@ -210,7 +222,7 @@ func newState(root string, search *planner.Search, entries []history.Entry, step
 		warnings = append(warnings, history.Warning(w))
 	}
 	if scanWarnings > 0 {
-		warnings = append(warnings, history.Warning{Code: "scan_warnings", Message: fmt.Sprintf(
+		warnings = append(warnings, history.Warning{Code: history.CodeScanWarnings, Message: fmt.Sprintf(
 			"scan reported %s; run \"fx-repro scan\" to see them", plural(scanWarnings, "warning", "warnings"))})
 	}
 	return &history.State{
@@ -269,7 +281,6 @@ func writeOutcome(w io.Writer, st *history.State) {
 		if len(st.Baseline) > 0 {
 			fmt.Fprintf(w, "Baseline kept enabled with it: %s\n", strings.Join(st.Baseline, ", "))
 		}
-		fmt.Fprintln(w, "Next: fx-repro export will write this set (not implemented yet).")
 	default:
 		if n > 0 && st.Trial.ID == n+1 && st.History[n-1].Verdict == planner.Unknown {
 			fmt.Fprintf(w, "Trial %d repeats trial %d, which was recorded unknown.\n", st.Trial.ID, n)
@@ -294,6 +305,8 @@ func writeOutcome(w io.Writer, st *history.State) {
 func writeNext(w io.Writer, st *history.State, dir, statePath string) {
 	fmt.Fprintf(w, "\nState: %s\n", statePath)
 	switch {
+	case st.Done && len(st.Suspects) > 0:
+		fmt.Fprintf(w, "Next: write this set as a cfg snippet and a shareable report with\n  %s\n", again("export", "", dir, statePath))
 	case st.Done:
 	case st.Trial.ID <= len(st.History):
 		fmt.Fprintf(w, "Next: trial %d already has a verdict; run\n  %s\n", st.Trial.ID, again("plan", "", dir, statePath))

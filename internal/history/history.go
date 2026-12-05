@@ -10,6 +10,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"strings"
 )
 
 // SchemaVersion is the version of the state file. It changes only when an
@@ -57,6 +58,9 @@ type Warning struct {
 	Message string `json:"message"`
 }
 
+// CodeScanWarnings is the state warning that counts the scan's warnings.
+const CodeScanWarnings = "scan_warnings"
+
 // Read loads a state file. A missing file returns an error that matches
 // fs.ErrNotExist. Verdict values are not checked here; the planner does that.
 func Read(path string) (*State, error) {
@@ -80,25 +84,36 @@ func Read(path string) (*State, error) {
 	return &st, nil
 }
 
-// Write saves a state file, creating its folder as needed. It writes to a
-// temporary file in the same folder and renames it into place. On Windows
-// an existing file is removed first, because rename cannot replace it.
-// Nil lists in st are replaced with empty ones first.
+// Write saves a state file with WriteFile. Nil lists in st are replaced with
+// empty ones first.
 func Write(path string, st *State) error {
 	st.normalize()
 	data, err := json.MarshalIndent(st, "", "  ")
 	if err != nil {
 		return err
 	}
-	data = append(data, '\n')
-
-	dir := filepath.Dir(path)
-	if err := os.MkdirAll(dir, 0o755); err != nil {
+	if err := WriteFile(path, append(data, '\n')); err != nil {
 		return fmt.Errorf("cannot write state file %q: %w", path, err)
 	}
-	tmp, err := os.CreateTemp(dir, ".state-*.json")
+	return nil
+}
+
+// WriteFile writes data to path, creating its folder as needed. It writes to
+// a temporary file in the same folder and renames it into place, so a link
+// at path is replaced, not written through. On Windows an existing file is
+// removed first, because rename cannot replace it. It refuses a path named
+// server.cfg.
+func WriteFile(path string, data []byte) error {
+	if IsServerCfg(path) {
+		return errors.New("fx-repro never writes a file named server.cfg")
+	}
+	dir := filepath.Dir(path)
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return err
+	}
+	tmp, err := os.CreateTemp(dir, ".fx-repro-*.tmp")
 	if err != nil {
-		return fmt.Errorf("cannot write state file %q: %w", path, err)
+		return err
 	}
 	_, err = tmp.Write(data)
 	if cerr := tmp.Close(); err == nil {
@@ -109,9 +124,16 @@ func Write(path string, st *State) error {
 	}
 	if err != nil {
 		os.Remove(tmp.Name())
-		return fmt.Errorf("cannot write state file %q: %w", path, err)
 	}
-	return nil
+	return err
+}
+
+// IsServerCfg reports whether the last element of path, with either
+// separator, is server.cfg in any case. Trailing dots and spaces are
+// ignored, as Windows ignores them.
+func IsServerCfg(path string) bool {
+	base := path[strings.LastIndexAny(path, `/\`)+1:]
+	return strings.EqualFold(strings.TrimRight(base, ". "), "server.cfg")
 }
 
 // replaceFile moves tmp onto dest. Windows cannot rename over an existing
